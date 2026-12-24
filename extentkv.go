@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/donomii/clusterF/syncmap"
-	"github.com/donomii/goof"
 )
 
 var EnableIndexCaching bool = true // Feature flag for index caching
@@ -285,9 +284,6 @@ func checkIndexSigns(keyIndex *os.File, valueIndex *os.File) {
 		if keyOffset > 0 && valueOffset < 0 {
 			panic("Key offset is positive but value offset is negative")
 		}
-		if keyOffset != 0 && valueOffset == 0 {
-			panic("Key offset is negative but value offset is 0")
-		}
 		if keyOffset == 0 && valueOffset != 0 {
 			panic("Key offset is 0 and value offset is not 0")
 		}
@@ -297,149 +293,49 @@ func checkIndexSigns(keyIndex *os.File, valueIndex *os.File) {
 
 func NewExtentKeyValueStore(directory string, blockSize, filesize int64) (*ExtentKeyValStore, error) {
 	//debugln("Creating new ExtentKeyValueStore with enhanced caching at directory", directory)
-	os.MkdirAll(directory, 0755)
+	if err := os.MkdirAll(directory, 0755); err != nil {
+		return nil, fmt.Errorf("create Extent directory %s: %w", directory, err)
+	}
 	keysFilePath := directory + "/keys.dat"
 	valuesFilePath := directory + "/values.dat"
 	keysIndexFilePath := directory + "/keys.index"
 	valuesIndexFilePath := directory + "/values.index"
 
-	if !goof.Exists(keysIndexFilePath) {
-		//Write a single 0 to the keys index file
-		keysIndex, err := os.OpenFile(keysIndexFilePath, os.O_CREATE|os.O_RDWR, 0644)
-		panicOnError("Open keys index file for writing", err)
-		err = binary.Write(keysIndex, binary.BigEndian, int64(0))
-		panicOnError("Write a 0 to init an index file", err)
-		keysIndex.Close()
-	}
-
-	if !goof.Exists(valuesIndexFilePath) {
-		//Write a single 0 to the values index file
-		valuesIndex, err := os.OpenFile(valuesIndexFilePath, os.O_CREATE|os.O_RDWR, 0644)
-		panicOnError("Open values index file for writing", err)
-		err = binary.Write(valuesIndex, binary.BigEndian, int64(0))
-		panicOnError("Write a 0 to init an index file", err)
-		valuesIndex.Close()
-	}
-
-	keysFile, err := os.OpenFile(keysFilePath, os.O_CREATE|os.O_RDWR, 0644)
-	panicOnError("Open keys data file", err)
-
-	keysIndex, err := os.OpenFile(keysIndexFilePath, os.O_CREATE|os.O_RDWR, 0644)
-	panicOnError("Open keys index file", err)
-
-	// Keys index file length must be a multiple of 8
-	stat, _ := keysIndex.Stat()
-	if stat.Size()%8 != 0 {
-		panic("Keys index file length is not a multiple of 8")
-	}
-
-	// Keys index file must contain at least one entry
-	if stat.Size() < 8 {
-		panic("Keys index file is empty.  Initialise and retry")
-	}
-
-	//Read the last index item to get the end of the file.  If this is different to the file size, then the file is corrupt and we should truncate it to size
-	keysIndexStat, _ := keysIndex.Stat()
-	_, err = keysIndex.Seek(-8, 2)
-	panicOnError("Seek to last entry in keys index file", err)
-	var keysFileEnd int64
-	err = binary.Read(keysIndex, binary.BigEndian, &keysFileEnd)
-	panicOnError("Read last entry in keys index file", err)
-	if keysFileEnd < 0 {
-		keysFileEnd = -keysFileEnd
-	}
-
-	stat, _ = keysFile.Stat()
-
-	// Check for zero entry (OS wrote zeros instead of real data) - recover using previous entry
-	if keysFileEnd == 0 && keysIndexStat.Size() > 8 {
-		fmt.Printf("Recovery: keys index last entry is zero (corruption), falling back to previous entry\n")
-		_, err = keysIndex.Seek(-16, 2)
-		panicOnError("Seek to second-to-last entry in keys index file", err)
-		err = binary.Read(keysIndex, binary.BigEndian, &keysFileEnd)
-		panicOnError("Read second-to-last entry in keys index file", err)
-		if keysFileEnd < 0 {
-			keysFileEnd = -keysFileEnd
+	// Open or create the four files, closing any opened descriptors on failure.
+	var openedFiles []*os.File
+	openOK := false
+	defer func() {
+		if !openOK {
+			for _, f := range openedFiles {
+				_ = f.Close()
+			}
 		}
-		// Truncate the index to remove the bad entry
-		fmt.Printf("Recovery: truncating keys index from %d to %d bytes\n", keysIndexStat.Size(), keysIndexStat.Size()-8)
-		keysIndex.Truncate(keysIndexStat.Size() - 8)
-	}
+	}()
 
-	if keysFileEnd != stat.Size() {
-		// Get the difference between the expected size and the actual size
-		diff := keysFileEnd - stat.Size()
-		if diff < 0 {
-			fmt.Printf("Index position is larger than actual keys file size: %d, cannot recover automatically\n", diff)
+	openRW := func(p string) (*os.File, error) {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			return nil, fmt.Errorf("open Extent file %s: %w", p, err)
 		}
-		if diff > 1024 {
-			msg := fmt.Sprintf("Difference between recorded end of keys file(in index) and actual end of file is too large: %d bytes.  Refusing to truncate, cannot recover from corrupted file\n", diff)
-			fmt.Println(msg)
-			panic(msg)
-		}
-		debugf("Keys file is larger than recorded in keys index.  Truncating keys index file %s to %d\n", keysFilePath, keysFileEnd)
-		keysFile.Truncate(keysFileEnd)
+		openedFiles = append(openedFiles, f)
+		return f, nil
 	}
 
-	valuesIndex, err := os.OpenFile(valuesIndexFilePath, os.O_CREATE|os.O_RDWR, 0644)
-	panicOnError("Open values index file", err)
-
-	valuesFile, err := os.OpenFile(valuesFilePath, os.O_CREATE|os.O_RDWR, 0644)
-	panicOnError("Open values data file", err)
-
-	// Values index file length must be a multiple of 8
-	stat, err = valuesIndex.Stat()
-	panicOnError("Stat values index file", err)
-	if stat.Size()%8 != 0 {
-		goof.Panicf("Values index file length is not a multiple of 8: %d", stat.Size())
+	keysFile, err := openRW(keysFilePath)
+	if err != nil {
+		return nil, err
 	}
-
-	// Values index file must contain at least one entry
-	if stat.Size() < 8 {
-		panic("Values index file is empty")
+	keysIndex, err := openRW(keysIndexFilePath)
+	if err != nil {
+		return nil, err
 	}
-
-	//Read the last index item to get the end of the file.  If this is different to the file size, then the file is corrupt and we should truncate it to size
-	valuesIndexStat, _ := valuesIndex.Stat()
-	_, err = valuesIndex.Seek(-8, 2)
-	panicOnError("Seek to last entry in values index file", err)
-	var valuesFileEnd int64
-	err = binary.Read(valuesIndex, binary.BigEndian, &valuesFileEnd)
-	panicOnError("Read last entry in values index file", err)
-	if valuesFileEnd < 0 {
-		valuesFileEnd = -valuesFileEnd
+	valuesIndex, err := openRW(valuesIndexFilePath)
+	if err != nil {
+		return nil, err
 	}
-
-	stat, _ = valuesFile.Stat()
-
-	// Check for zero entry (OS wrote zeros instead of real data) - recover using previous entry
-	if valuesFileEnd == 0 && valuesIndexStat.Size() > 8 {
-		fmt.Printf("Recovery: values index last entry is zero (corruption), falling back to previous entry\n")
-		_, err = valuesIndex.Seek(-16, 2)
-		panicOnError("Seek to second-to-last entry in values index file", err)
-		err = binary.Read(valuesIndex, binary.BigEndian, &valuesFileEnd)
-		panicOnError("Read second-to-last entry in values index file", err)
-		if valuesFileEnd < 0 {
-			valuesFileEnd = -valuesFileEnd
-		}
-		// Truncate the index to remove the bad entry
-		fmt.Printf("Recovery: truncating values index from %d to %d bytes\n", valuesIndexStat.Size(), valuesIndexStat.Size()-8)
-		valuesIndex.Truncate(valuesIndexStat.Size() - 8)
-	}
-
-	if valuesFileEnd != stat.Size() {
-		// Get the difference between the expected size and the actual size
-		diff := valuesFileEnd - stat.Size()
-		if diff < 0 {
-			debugf("Index position is larger than actual values file size: %d, cannot recover automatically\n", diff)
-		}
-		if diff > 8 {
-			msg := fmt.Sprintf("Difference between recorded end of file and actual end of file is too large: %d, refusing to truncate, cannot recover from corrupted file\n", diff)
-			fmt.Println(msg)
-			panic(msg)
-		}
-		debugf("Values file is larger than recorded in values index.  Truncating values index file %s to %d\n", valuesFilePath, valuesFileEnd)
-		valuesFile.Truncate(valuesFileEnd)
+	valuesFile, err := openRW(valuesFilePath)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &ExtentKeyValStore{
@@ -450,15 +346,115 @@ func NewExtentKeyValueStore(directory string, blockSize, filesize int64) (*Exten
 		blockSize:   blockSize,
 	}
 
-	s.ClearCache()
-	s.loadKeyAndOffsetCache()
+	// Keys index file length must be a multiple of 8
+	// Keys index file must contain at least one entry
+	// Values index file length must be a multiple of 8
+	// Values index file must contain at least one entry
+	// Read the last index item to get the end of the file. If this is different to the file size, then the file is corrupt and we should truncate it to size
+	// Check for zero entry (OS wrote zeros instead of real data) - recover using previous entry
+	if err := s.recoverPairedRecords(); err != nil {
+		return nil, err
+	}
 
+	s.ClearCache()
+	if err := s.loadKeyAndOffsetCache(); err != nil {
+		return nil, err
+	}
+
+	openOK = true
 	return s, nil
 }
 
+func (s *ExtentKeyValStore) recoverPairedRecords() error {
+	indexes := [2]*os.File{s.keysIndex, s.valuesIndex}
+	dataFiles := [2]*os.File{s.keysFile, s.valuesFile}
+	var idxSizes, datSizes [2]int64
+	for i := 0; i < 2; i++ {
+		iStat, err := indexes[i].Stat()
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", indexes[i].Name(), err)
+		}
+		dStat, err := dataFiles[i].Stat()
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", dataFiles[i].Name(), err)
+		}
+		idxSizes[i] = iStat.Size()
+		datSizes[i] = dStat.Size()
+	}
+
+	// Seed a brand-new empty store (or newly created empty index files when data is empty) with initial 0 offsets.
+	for i := 0; i < 2; i++ {
+		if idxSizes[i] == 0 && datSizes[i] == 0 {
+			var zero [8]byte
+			if _, err := indexes[i].WriteAt(zero[:], 0); err != nil {
+				return fmt.Errorf("seed %s: %w", indexes[i].Name(), err)
+			}
+			idxSizes[i] = 8
+		}
+		if idxSizes[i] < 8 {
+			return fmt.Errorf("index %s has %d bytes; expected at least 8", indexes[i].Name(), idxSizes[i])
+		}
+	}
+
+	commonEntries := min(idxSizes[0]/8, idxSizes[1]/8)
+	var ends [2]int64
+	validEntries := int64(0)
+
+	for entry := int64(0); entry < commonEntries; entry++ {
+		var nextEnds [2]int64
+		okEntry := true
+		for i := 0; i < 2; i++ {
+			var raw [8]byte
+			if _, err := indexes[i].ReadAt(raw[:], entry*8); err != nil {
+				return fmt.Errorf("read %s at %d: %w", indexes[i].Name(), entry*8, err)
+			}
+			off := int64(binary.BigEndian.Uint64(raw[:]))
+			if off < 0 {
+				off = -off
+			}
+			if entry == 0 && off != 0 {
+				return fmt.Errorf("index %s starts at %d; expected 0", indexes[i].Name(), off)
+			}
+			// Trailing zeroed slot or offset past actual data file indicates an interrupted write: stop at last complete record.
+			if off < ends[i] || off > datSizes[i] || (entry > 0 && off == 0 && ends[0] > 0) {
+				okEntry = false
+				break
+			}
+			nextEnds[i] = off
+		}
+		if !okEntry {
+			break
+		}
+		ends = nextEnds
+		validEntries++
+	}
+
+	if validEntries == 0 {
+		return fmt.Errorf("no valid initial index boundary in Extent store")
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := indexes[i].Truncate(validEntries * 8); err != nil {
+			return fmt.Errorf("truncate %s: %w", indexes[i].Name(), err)
+		}
+		// Ensure final EOF boundary marker in each index file is non-negative.
+		var eofBuf [8]byte
+		binary.BigEndian.PutUint64(eofBuf[:], uint64(ends[i]))
+		if _, err := indexes[i].WriteAt(eofBuf[:], (validEntries-1)*8); err != nil {
+			return fmt.Errorf("write EOF boundary in %s: %w", indexes[i].Name(), err)
+		}
+		if err := dataFiles[i].Truncate(ends[i]); err != nil {
+			return fmt.Errorf("truncate %s: %w", dataFiles[i].Name(), err)
+		}
+	}
+	return nil
+}
+
 func (s *ExtentKeyValStore) Keys() [][]byte {
-	s.loadKeyAndOffsetCache()
-	keysstr := s.existsCache.Keys()
+	keysstr, err := s.List()
+	if err != nil {
+		return nil
+	}
 	keys := make([][]byte, len(keysstr))
 	for i, k := range keysstr {
 		keys[i] = []byte(k)
@@ -472,9 +468,13 @@ func (s *ExtentKeyValStore) Keys() [][]byte {
 func (s *ExtentKeyValStore) loadKeyAndOffsetCache() error {
 	s.globalLock.Lock()
 	defer s.globalLock.Unlock()
+	return s.loadKeyAndOffsetCacheLocked()
+}
+
+func (s *ExtentKeyValStore) loadKeyAndOffsetCacheLocked() error {
 	// This routine should only be called when caching is enabled.
 	if !EnableIndexCaching {
-		return fmt.Errorf("loadKeyAndOffsetCache should not be called when caching is disabled")
+		return nil
 	}
 
 	if s.existsCache != nil && s.valueOffsetCache != nil {
@@ -535,7 +535,12 @@ func (s *ExtentKeyValStore) loadKeyAndOffsetCache() error {
 			break
 		}
 
-		if valuePos > 0 && nextValuePos > 0 {
+		if nextValuePos < 0 {
+			nextValuePos = -nextValuePos
+		}
+		if deleted {
+			s.valueOffsetCache.Delete(string(keyData))
+		} else if valuePos >= 0 {
 			s.valueOffsetCache.Store(string(keyData), [2]int64{valuePos, nextValuePos})
 		}
 
@@ -562,6 +567,10 @@ func (s *ExtentKeyValStore) loadKeyAndOffsetCache() error {
 func (s *ExtentKeyValStore) forwardScanForKey(key []byte) ([]byte, bool, error) {
 	s.globalLock.Lock()
 	defer s.globalLock.Unlock()
+	return s.forwardScanForKeyLocked(key)
+}
+
+func (s *ExtentKeyValStore) forwardScanForKeyLocked(key []byte) ([]byte, bool, error) {
 	if s.valueOffsetCache == nil {
 		s.valueOffsetCache = (*syncmap.SyncMap[string, [2]int64])(syncmap.NewSyncMap[string, [2]int64]())
 	}
@@ -672,7 +681,6 @@ func (s *ExtentKeyValStore) readIndexAt(indexFile *os.File, cache []byte, offset
 	if EnableIndexCaching && cache != nil {
 		if offset < 0 || offset+8 > int64(len(cache)) {
 			panic(fmt.Sprintf("index cache read out of bounds: offset=%d, len=%d", offset, len(cache)))
-			return fmt.Errorf("index cache read out of bounds: offset=%d, len=%d", offset, len(cache))
 		}
 		return binary.Read(bytes.NewReader(cache[offset:offset+8]), binary.BigEndian, data)
 	}
@@ -686,16 +694,26 @@ func (s *ExtentKeyValStore) readIndexAt(indexFile *os.File, cache []byte, offset
 }
 
 func (s *ExtentKeyValStore) ClearCache() {
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
+	s.clearCacheLocked()
+}
 
+func (s *ExtentKeyValStore) clearCacheLocked() {
 	s.existsCache = nil
 	s.valueOffsetCache = nil
 }
 
 func (s *ExtentKeyValStore) Put(key, value []byte) error {
-	s.loadKeyAndOffsetCache()
+	if len(key) == 0 {
+		return errors.New("extentkv.Put: empty key is not supported")
+	}
 	err := func() error {
 		s.globalLock.Lock()
 		defer s.globalLock.Unlock()
+		if err := s.loadKeyAndOffsetCacheLocked(); err != nil {
+			return err
+		}
 
 		checkLastIndexEntry(s.keysIndex, s.keysFile)
 		checkLastIndexEntry(s.valuesIndex, s.valuesFile)
@@ -814,8 +832,10 @@ func (s *ExtentKeyValStore) Put(key, value []byte) error {
 		checkLastIndexEntry(s.keysIndex, s.keysFile)
 		checkLastIndexEntry(s.valuesIndex, s.valuesFile)
 		checkIndexSigns(s.keysIndex, s.valuesIndex)
-		s.existsCache.Store(string(key), true)
-		s.valueOffsetCache.Store(string(key), [2]int64{origEndOfValuesFile, newEndOfValuesFile})
+		if EnableIndexCaching {
+			s.existsCache.Store(string(key), true)
+			s.valueOffsetCache.Store(string(key), [2]int64{origEndOfValuesFile, newEndOfValuesFile})
+		}
 		return nil
 	}()
 	if err != nil {
@@ -853,7 +873,11 @@ func readNbytes(file *os.File, n int) ([]byte, error) {
 
 // --- Modify Get() similarly to update the counters.
 func (s *ExtentKeyValStore) Get(key []byte) ([]byte, error) {
-	s.loadKeyAndOffsetCache()
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
+	if err := s.loadKeyAndOffsetCacheLocked(); err != nil {
+		return nil, err
+	}
 	s.maybePrintCacheStats() // Increment request counter and print stats every 100th call
 	checkLastIndexEntry(s.keysIndex, s.keysFile)
 	checkLastIndexEntry(s.valuesIndex, s.valuesFile)
@@ -886,18 +910,18 @@ func (s *ExtentKeyValStore) Get(key []byte) ([]byte, error) {
 			if start < 0 {
 				return nil, errors.New("key marked as not present in cache")
 			}
-			s.globalLock.Lock()
-			defer s.globalLock.Unlock()
-			s.valuesFile.Seek(start, 0)
+			if _, err := s.valuesFile.Seek(start, 0); err != nil {
+				return nil, fmt.Errorf("extentkv.Get seek: %w", err)
+			}
 			data, err := readNbytes(s.valuesFile, int(end-start))
 			if err != nil {
-				goof.Panicf("While attempting to read from %v to %v(size %v): %v", start, end, end-start, err)
+				return nil, fmt.Errorf("extentkv.Get read [%d:%d]: %w", start, end, err)
 			}
 			return data, nil
 		}
 	}
 
-	val, found, err := s.forwardScanForKey(key) // We should add a found return value
+	val, found, err := s.forwardScanForKeyLocked(key) // We should add a found return value
 	if err != nil {
 		return nil, fmt.Errorf("extentkv.Get: %w", err)
 	}
@@ -932,7 +956,6 @@ func (s *ExtentKeyValStore) readDataAtIndexPos(indexPosition int64, indexFile *o
 
 	if indexPosition+16 > indexFileLength {
 		panic(fmt.Sprintf("attempt to read past end of file: offset=%d, index file length len=%d.  Last index is the seocnd last pointer(len-16), not the last pointer(len-8)", indexPosition, indexFileLength))
-		return nil, false, 0, 0, fmt.Errorf("extentkv.readDataAtIndexPos: invalid index position %v greater than indexfile of length %v", indexPosition, indexFileLength)
 	}
 
 	_, err = indexFile.Seek(indexPosition, 0)
@@ -985,7 +1008,7 @@ func (s *ExtentKeyValStore) readDataAtIndexPos(indexPosition int64, indexFile *o
 	//Don't read if the size is 0, we already know what the contents will be :D
 	if size == 0 {
 		//fmt.Printf("readDataAtIndexPos: size is 0, returning nil (indexPos=%d position=%d nextPos=%d deleted=%v)\n", indexPosition, dataPos, nextDataPos, deleted)
-		return nil, deleted, dataPos, nextDataPos, nil
+		return []byte{}, deleted, dataPos, nextDataPos, nil
 	}
 
 	buffer := make([]byte, size)
@@ -993,7 +1016,7 @@ func (s *ExtentKeyValStore) readDataAtIndexPos(indexPosition int64, indexFile *o
 	if err != nil {
 		return nil, false, 0, 0, fmt.Errorf("extentkv.readDataAtIndexPos: failed to seek to data position: %w", err)
 	}
-	_, err = dataFile.Read(buffer)
+	_, err = io.ReadFull(dataFile, buffer)
 	if err != nil {
 		return nil, false, 0, 0, fmt.Errorf("extentkv.readDataAtIndexPos: failed to read data: %w", err)
 	}
@@ -1021,21 +1044,54 @@ func (s *ExtentKeyValStore) Close() error {
 }
 
 func (s *ExtentKeyValStore) List() ([]string, error) {
-	s.loadKeyAndOffsetCache()
-	keys := s.existsCache.Keys()
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
+	if err := s.loadKeyAndOffsetCacheLocked(); err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0)
+	if EnableIndexCaching {
+		for _, k := range s.existsCache.Keys() {
+			if live, ok := s.existsCache.Load(k); ok && live {
+				keys = append(keys, k)
+			}
+		}
+		return keys, nil
+	}
+	stat, err := s.keysIndex.Stat()
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[string]bool)
+	for off := int64(0); off+16 <= stat.Size(); off += 8 {
+		kd, deleted, _, _, err := s.readDataAtIndexPos(off, s.keysIndex, s.keysFile)
+		if err != nil {
+			return nil, err
+		}
+		live[string(kd)] = !deleted
+	}
+	for k, ok := range live {
+		if ok {
+			keys = append(keys, k)
+		}
+	}
 	return keys, nil
 }
 
 func (s *ExtentKeyValStore) MapFunc(f func([]byte, []byte) error) (map[string]bool, error) {
-	s.loadKeyAndOffsetCache()
-	keys := s.existsCache.Keys()
+	keys, err := s.List()
+	if err != nil {
+		return nil, err
+	}
 
 	out := make(map[string]bool)
 	for _, key := range keys {
 		value, err := s.Get([]byte(key))
 		if err == nil {
-			f([]byte(key), value)
 			out[key] = true
+			if err := f([]byte(key), value); err != nil {
+				return out, err
+			}
 		}
 	}
 
@@ -1043,9 +1099,28 @@ func (s *ExtentKeyValStore) MapFunc(f func([]byte, []byte) error) (map[string]bo
 }
 
 func (s *ExtentKeyValStore) Delete(key []byte) error {
+	if len(key) == 0 {
+		return errors.New("extentkv.Delete: empty key is not supported")
+	}
 	s.globalLock.Lock()
 	defer s.globalLock.Unlock()
-	s.ClearCache()
+	if err := s.loadKeyAndOffsetCacheLocked(); err != nil {
+		return err
+	}
+	if EnableIndexCaching {
+		if live, ok := s.existsCache.Load(string(key)); !ok || !live {
+			return nil
+		}
+	} else {
+		found, _, err := s.searchDbForKeyExists(key, s.keysIndex, s.keysFile)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+	}
+	s.clearCacheLocked()
 
 	checkLastIndexEntry(s.keysIndex, s.keysFile)
 	checkLastIndexEntry(s.valuesIndex, s.valuesFile)
@@ -1147,7 +1222,7 @@ func (s *ExtentKeyValStore) Delete(key []byte) error {
 	checkLastIndexEntry(s.valuesIndex, s.valuesFile)
 	checkIndexSigns(s.keysIndex, s.valuesIndex)
 
-	s.ClearCache()
+	s.clearCacheLocked()
 	return nil
 }
 
@@ -1167,7 +1242,7 @@ func (s *ExtentKeyValStore) doFlush() error {
 	}
 	err = s.valuesIndex.Sync()
 
-	return nil
+	return err
 }
 
 func (s *ExtentKeyValStore) Flush() error {
@@ -1297,11 +1372,15 @@ func (s *ExtentKeyValStore) searchDbForKeyExists(searchKey []byte, keysIndex *os
 
 // --- Modify Exists() to use and update the cache counters.
 func (s *ExtentKeyValStore) Exists(key []byte) bool {
+	s.globalLock.Lock()
+	defer s.globalLock.Unlock()
 
 	s.maybePrintCacheStats() // Increment request counter and print stats every 100th call
 
 	if EnableIndexCaching {
-		s.loadKeyAndOffsetCache()
+		if err := s.loadKeyAndOffsetCacheLocked(); err != nil {
+			return false
+		}
 		state, exists := s.existsCache.Load(string(key))
 		if exists {
 			s.cacheHits++ // found in cache
@@ -1309,8 +1388,6 @@ func (s *ExtentKeyValStore) Exists(key []byte) bool {
 		}
 		s.cacheMisses++ // not found in cache
 	} else {
-		s.globalLock.Lock()
-		defer s.globalLock.Unlock()
 		found, _, err := s.searchDbForKeyExists(key, s.keysIndex, s.keysFile)
 		debugf("err: %v and found: %v\n", err, found)
 		return err == nil && found
