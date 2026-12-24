@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	_ "log"
 	"math/big"
 	"os"
@@ -50,6 +49,11 @@ func (d *DefaultOps) KeyHistory(key []byte) ([][]byte, error) {
 // HashFunc is the type of function used to hash keys for consistent hashing.
 type HashFunc func(data []byte) uint64
 
+type compactingShard struct {
+	store   KvLike
+	touched map[string]bool
+}
+
 // EnsembleKv represents the ensemble key-value store.
 type EnsembleKv struct {
 	DefaultOps
@@ -66,12 +70,23 @@ type EnsembleKv struct {
 	filesize    int64
 	running     atomic.Bool
 
+	stopCh     chan struct{}
+	workerDone chan struct{}
+	closeOnce  sync.Once
+
 	compactMu        sync.Mutex
 	substoreLocks    *syncmap.SyncMap[int, *sync.Mutex]
-	compactingStores *syncmap.SyncMap[int, KvLike]
+	compactingStores *syncmap.SyncMap[int, *compactingShard]
 }
 
 func NewEnsembleKv(directory string, N, maxBlock, maxKeys, filesie int64, createStore CreatorFunc) (*EnsembleKv, error) {
+	if N <= 0 {
+		return nil, fmt.Errorf("invalid substore count %d: expected N > 0", N)
+	}
+	if createStore == nil {
+		return nil, fmt.Errorf("createStore callback must not be nil")
+	}
+
 	store := &EnsembleKv{
 		directory:        directory,
 		N:                N,
@@ -83,7 +98,9 @@ func NewEnsembleKv(directory string, N, maxBlock, maxKeys, filesie int64, create
 		substores:        syncmap.NewSyncMap[int, KvLike](),
 		flushStore:       syncmap.NewSyncMap[int, bool](),
 		substoreLocks:    syncmap.NewSyncMap[int, *sync.Mutex](),
-		compactingStores: syncmap.NewSyncMap[int, KvLike](),
+		compactingStores: syncmap.NewSyncMap[int, *compactingShard](),
+		stopCh:           make(chan struct{}),
+		workerDone:       make(chan struct{}),
 	}
 
 	if err := os.MkdirAll(directory, os.ModePerm); err != nil {
@@ -99,34 +116,61 @@ func NewEnsembleKv(directory string, N, maxBlock, maxKeys, filesie int64, create
 		return nil, err
 	}
 
-	store.saveMetadata()
+	if err := store.saveMetadata(); err != nil {
+		store.closeOpenedSubstores()
+		return nil, err
+	}
 
-	go store.flushWorker()
 	store.running.Store(true)
+	go store.flushWorker()
 
 	return store, nil
 }
 
 func (s *EnsembleKv) flushWorker() {
 	// Periodically flush the substores to disk
+	defer close(s.workerDone)
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
 	for {
-		time.Sleep(10 * time.Second)
-		if !s.running.Load() {
-			continue
-		}
-		s.flushStore.Range(func(i int, needsFlush bool) bool {
-			if needsFlush {
-				if substore, ok := s.substores.Load(i); ok {
-					if err := substore.Flush(); err != nil {
-						fmt.Printf("Error flushing substore %d: %v\n", i, err)
-					} else {
-						s.flushStore.Store(i, false)
-					}
-				}
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			if !s.running.Load() {
+				return
 			}
-			return true
-		})
+			s.flushStore.Range(func(i int, needsFlush bool) bool {
+				if !s.running.Load() {
+					return false
+				}
+				if needsFlush {
+					s.runInSubstore(i, func(substore KvLike) {
+						if err := substore.Flush(); err != nil {
+							fmt.Printf("Error flushing substore %d: %v\n", i, err)
+						} else {
+							s.flushStore.Store(i, false)
+						}
+					})
+				}
+				return true
+			})
+		}
 	}
+}
+
+func dirHasEntries(path string) bool {
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) > 0
+}
+
+func (s *EnsembleKv) closeOpenedSubstores() {
+	s.substores.Range(func(i int, substore KvLike) bool {
+		_ = substore.Close()
+		s.substores.Delete(i)
+		return true
+	})
 }
 
 // setup initializes the store by creating the directory structure and substores.
@@ -145,7 +189,7 @@ func (s *EnsembleKv) setup() error {
 		oldPath := subPath + ".old"
 
 		if _, err := os.Stat(compactPath); err == nil {
-			os.RemoveAll(compactPath)
+			_ = os.RemoveAll(compactPath)
 		}
 
 		if _, err := os.Stat(oldPath); err == nil {
@@ -155,25 +199,34 @@ func (s *EnsembleKv) setup() error {
 				primaryExists = true
 			}
 
-			if primaryExists {
+			// If oldPath has actual files while subPath is merely an empty directory from an interrupted swap, restore oldPath.
+			if primaryExists && (dirHasEntries(subPath) || !dirHasEntries(oldPath)) {
 				// Try to open it
 				testStore, err := s.createStore(subPath, s.maxBlock, s.filesize)
 				if err == nil {
-					testStore.Close()
-					os.RemoveAll(oldPath)
+					_ = testStore.Close()
+					_ = os.RemoveAll(oldPath)
 				} else {
 					// Primary exists but is broken, revert from old
-					os.RemoveAll(subPath)
-					os.Rename(oldPath, subPath)
+					_ = os.RemoveAll(subPath)
+					if renErr := os.Rename(oldPath, subPath); renErr != nil {
+						s.closeOpenedSubstores()
+						return renErr
+					}
 				}
 			} else {
 				// Primary does not exist, revert from old
-				os.Rename(oldPath, subPath)
+				_ = os.RemoveAll(subPath)
+				if renErr := os.Rename(oldPath, subPath); renErr != nil {
+					s.closeOpenedSubstores()
+					return renErr
+				}
 			}
 		}
 
 		substore, err := s.createStore(subPath, s.maxBlock, s.filesize)
 		if err != nil {
+			s.closeOpenedSubstores()
 			return err
 		}
 		s.substores.Store(int(i), substore)
@@ -222,6 +275,9 @@ func (s *EnsembleKv) runInSubstoreWithErr(id int, f func(substore KvLike) error)
 	}
 	lock.Lock()
 	defer lock.Unlock()
+	if !s.running.Load() {
+		return fmt.Errorf("store is closed")
+	}
 	if substore, ok := s.substores.Load(id); ok {
 		return f(substore)
 	}
@@ -333,7 +389,8 @@ func (s *EnsembleKv) Put(key []byte, val []byte) error {
 
 		// Dual-write if compacting
 		if compactSide, ok := s.compactingStores.Load(index); ok {
-			if err := compactSide.Put(key, val); err != nil {
+			compactSide.touched[string(key)] = true
+			if err := compactSide.store.Put(key, val); err != nil {
 				return fmt.Errorf("dual-write failed for substore %d: %w", index, err)
 			}
 		}
@@ -361,8 +418,11 @@ func (s *EnsembleKv) Delete(key []byte) error {
 
 		// Dual-delete if compacting
 		if compactSide, ok := s.compactingStores.Load(index); ok {
-			if err := compactSide.Delete(key); err != nil {
-				return fmt.Errorf("dual-delete failed for substore %d: %w", index, err)
+			compactSide.touched[string(key)] = true
+			if compactSide.store.Exists(key) {
+				if err := compactSide.store.Delete(key); err != nil {
+					return fmt.Errorf("dual-delete failed for substore %d: %w", index, err)
+				}
 			}
 		}
 
@@ -414,21 +474,35 @@ func (s *EnsembleKv) Flush() error {
 
 // Close closes all substores.
 func (s *EnsembleKv) Close() error {
-	s.running.Store(false)
-
 	var firstErr error
-	var errMu sync.Mutex
-	s.substores.Range(func(i int, substore KvLike) bool {
-		s.runInSubstore(i, func(substore KvLike) {
-			if err := substore.Close(); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
+	s.closeOnce.Do(func() {
+		s.running.Store(false)
+		close(s.stopCh)
+		<-s.workerDone
+
+		s.compactMu.Lock()
+		defer s.compactMu.Unlock()
+
+		for i := 0; i < int(s.N); i++ {
+			lock, ok := s.substoreLocks.Load(i)
+			if !ok {
+				continue
 			}
-		})
-		return true
+			func() {
+				lock.Lock()
+				defer lock.Unlock()
+				if compactSide, ok := s.compactingStores.Load(i); ok {
+					_ = compactSide.store.Close()
+					s.compactingStores.Delete(i)
+				}
+				if substore, ok := s.substores.Load(i); ok {
+					if err := substore.Close(); err != nil && firstErr == nil {
+						firstErr = err
+					}
+					s.substores.Delete(i)
+				}
+			}()
+		}
 	})
 	return firstErr
 }
@@ -452,13 +526,29 @@ func (s *EnsembleKv) saveMetadata() error {
 		return err
 	}
 	metadataPath := filepath.Join(s.directory, "metadata.json")
-	return ioutil.WriteFile(metadataPath, data, 0644)
+	tmpPath := metadataPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, metadataPath)
 }
 
 // loadMetadata reads the store metadata from a file.
 func (s *EnsembleKv) loadMetadata() error {
 	metadataPath := filepath.Join(s.directory, "metadata.json")
-	data, err := ioutil.ReadFile(metadataPath)
+	data, err := os.ReadFile(metadataPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // No metadata exists, likely new store
@@ -468,6 +558,9 @@ func (s *EnsembleKv) loadMetadata() error {
 	var metadata Metadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
 		return err
+	}
+	if metadata.N <= 0 {
+		return fmt.Errorf("invalid substore count %d in %s", metadata.N, metadataPath)
 	}
 	s.generation = metadata.Generation
 	s.N = metadata.N
@@ -549,12 +642,22 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
 
+	if !s.running.Load() {
+		return fmt.Errorf("store is closed")
+	}
+
 	genPath := filepath.Join(s.directory, fmt.Sprintf("%d", s.generation))
 
 	for i := 0; i < int(s.N); i++ {
+		if !s.running.Load() {
+			return fmt.Errorf("store is closed")
+		}
+
 		subPath := filepath.Join(genPath, fmt.Sprintf("%d", i))
 		compactPath := subPath + ".compacting"
 		oldPath := subPath + ".old"
+
+		_ = os.RemoveAll(compactPath)
 
 		// Create temporary substore
 		compactStore, err := s.createStore(compactPath, s.maxBlock, s.filesize)
@@ -562,30 +665,38 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 			return fmt.Errorf("failed to create compact store for substore %d: %w", i, err)
 		}
 
-		// Register compact store for dual-writes
-		var originalStore KvLike
+		// Register compact store for dual-writes and snapshot live keys under shard lock
+		var keys [][]byte
+		shardState := &compactingShard{
+			store:   compactStore,
+			touched: make(map[string]bool),
+		}
 		err = s.runInSubstoreWithErr(i, func(substore KvLike) error {
-			s.compactingStores.Store(i, compactStore)
-			originalStore = substore
+			keys = substore.Keys()
+			s.compactingStores.Store(i, shardState)
 			return nil
 		})
 		if err != nil {
-			compactStore.Close()
+			_ = compactStore.Close()
+			_ = os.RemoveAll(compactPath)
 			return err
 		}
 
+		abortCompaction := func() {
+			_ = s.runInSubstore(i, func(KvLike) {
+				s.compactingStores.Delete(i)
+			})
+			_ = compactStore.Close()
+			_ = os.RemoveAll(compactPath)
+		}
+
 		// Iterate over keys from original store
-		keys := originalStore.Keys()
 		for _, key := range keys {
 			// Check key existence in target store -> exists -> next key
-			if compactStore.Exists(key) {
-				continue
-			}
-
 			// lock both source and target (via the substore lock)
 			copyErr := s.runInSubstoreWithErr(i, func(substore KvLike) error {
 				// check key existence in target store -> exists -> next key
-				if compactStore.Exists(key) {
+				if shardState.touched[string(key)] {
 					return nil
 				}
 
@@ -594,27 +705,45 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 				if err != nil {
 					return nil
 				}
+				if val == nil {
+					val = []byte{}
+				}
 
 				// copy key and value from source to target
 				if err := compactStore.Put(key, val); err != nil {
-					s.compactingStores.Delete(i)
-					compactStore.Close()
-					os.RemoveAll(compactPath)
 					return fmt.Errorf("compact copy failed for substore %d: %w", i, err)
 				}
 				return nil
 			})
 			if copyErr != nil {
+				abortCompaction()
 				return copyErr
 			}
 		}
 
 		// Swap sequence
 		swapErr := s.runInSubstoreWithErr(i, func(substore KvLike) error {
-			// Close both
-			substore.Close()
-			compactStore.Close()
+			if err := compactStore.Flush(); err != nil {
+				s.compactingStores.Delete(i)
+				_ = compactStore.Close()
+				_ = os.RemoveAll(compactPath)
+				return fmt.Errorf("failed to flush compacting substore %d: %w", i, err)
+			}
+			if err := compactStore.Close(); err != nil {
+				s.compactingStores.Delete(i)
+				_ = os.RemoveAll(compactPath)
+				return fmt.Errorf("failed to close compacting substore %d: %w", i, err)
+			}
 			s.compactingStores.Delete(i)
+
+			// Close both
+			if err := substore.Close(); err != nil {
+				if reopened, reErr := s.createStore(subPath, s.maxBlock, s.filesize); reErr == nil {
+					s.substores.Store(i, reopened)
+				}
+				_ = os.RemoveAll(compactPath)
+				return fmt.Errorf("failed to close original substore %d: %w", i, err)
+			}
 
 			// Rename primary to old
 			if err := os.Rename(subPath, oldPath); err != nil {
@@ -623,7 +752,7 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 				if reOpenErr == nil {
 					s.substores.Store(i, newOriginal)
 				}
-				os.RemoveAll(compactPath)
+				_ = os.RemoveAll(compactPath)
 				if reOpenErr != nil {
 					return fmt.Errorf("failed to rename original substore %d to .old: %v, and failed to re-open original: %w", i, err, reOpenErr)
 				}
@@ -633,7 +762,7 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 			// Rename compacting to primary
 			if err := os.Rename(compactPath, subPath); err != nil {
 				// Try to recover original if rename failed
-				os.Rename(oldPath, subPath)
+				_ = os.Rename(oldPath, subPath)
 				newOriginal, reOpenErr := s.createStore(subPath, s.maxBlock, s.filesize)
 				if reOpenErr == nil {
 					s.substores.Store(i, newOriginal)
@@ -649,12 +778,13 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 			if err != nil {
 				// This is a bad state, but we have the .old backup.
 				// Attempt to revert if possible
-				os.Rename(subPath, compactPath) // move bad new back
-				os.Rename(oldPath, subPath)     // restore old
+				_ = os.Rename(subPath, compactPath) // move bad new back
+				_ = os.Rename(oldPath, subPath)     // restore old
 				newOriginal, reOpenErr := s.createStore(subPath, s.maxBlock, s.filesize)
 				if reOpenErr == nil {
 					s.substores.Store(i, newOriginal)
 				}
+				_ = os.RemoveAll(compactPath)
 				if reOpenErr != nil {
 					return fmt.Errorf("failed to open new substore %d after swap: %v, and failed to revert to original: %w.  Good luck!", i, err, reOpenErr)
 				}
@@ -669,7 +799,7 @@ func (s *EnsembleKv) ConcurrentCompact() error {
 		}
 
 		// Final cleanup of .old
-		os.RemoveAll(oldPath)
+		_ = os.RemoveAll(oldPath)
 	}
 
 	return nil
