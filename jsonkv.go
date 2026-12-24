@@ -1,11 +1,12 @@
 package ensemblekv
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"sort"
 	"sync"
 )
 
@@ -15,6 +16,11 @@ type JsonKV struct {
 	filename string
 	data     map[string][]byte
 	mutex    sync.RWMutex
+}
+
+type jsonKVEntry struct {
+	Key   []byte `json:"key"`
+	Value []byte `json:"value"`
 }
 
 // NewJsonKV creates a new JSON key-value store
@@ -48,8 +54,30 @@ func (s *JsonKV) load() error {
 
 	// Create temporary map for string-based storage
 	tempMap := make(map[string][]byte)
-	if err := json.Unmarshal(data, &tempMap); err != nil {
-		return fmt.Errorf("failed to unmarshal data: %w", err)
+	trimmed := bytes.TrimSpace(data)
+	if bytes.HasPrefix(trimmed, []byte("[")) {
+		var entries []jsonKVEntry
+		if err := json.Unmarshal(data, &entries); err != nil {
+			return fmt.Errorf("failed to unmarshal entries: %w", err)
+		}
+		for _, entry := range entries {
+			k := string(entry.Key)
+			if _, exists := tempMap[k]; exists {
+				return fmt.Errorf("duplicate key %x in JSON store %s", entry.Key, s.filename)
+			}
+			val := entry.Value
+			if val == nil {
+				val = []byte{}
+			}
+			tempMap[k] = val
+		}
+	} else {
+		if err := json.Unmarshal(data, &tempMap); err != nil {
+			return fmt.Errorf("failed to unmarshal data: %w", err)
+		}
+		if tempMap == nil {
+			return fmt.Errorf("invalid JSON store %s: expected object or entry array, got null", s.filename)
+		}
 	}
 
 	s.data = tempMap
@@ -59,13 +87,66 @@ func (s *JsonKV) load() error {
 
 // save writes the in-memory data to JSON file
 func (s *JsonKV) save() error {
+	entries := make([]jsonKVEntry, 0, len(s.data))
+	for k, v := range s.data {
+		entries = append(entries, jsonKVEntry{Key: []byte(k), Value: v})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return bytes.Compare(entries[i].Key, entries[j].Key) < 0
+	})
 
-	data, err := json.MarshalIndent(s.data, "", "  ")
+	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	return os.WriteFile(s.filename, data, 0644)
+	perm := os.FileMode(0644)
+	if info, statErr := os.Stat(s.filename); statErr == nil {
+		perm = info.Mode().Perm()
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	dir := filepath.Dir(s.filename)
+	tmpFile, err := os.CreateTemp(dir, ".store-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.filename); err != nil {
+		return err
+	}
+	cleanup = false
+	if dirFile, dirErr := os.Open(dir); dirErr == nil {
+		syncErr := dirFile.Sync()
+		_ = dirFile.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+	}
+	return nil
 }
 
 // KeyHistory returns all values for a key, even if they are deleted
@@ -99,7 +180,9 @@ func (s *JsonKV) Get(key []byte) ([]byte, error) {
 	if !exists {
 		return nil, fmt.Errorf("key not found")
 	}
-	return value, nil
+	out := make([]byte, len(value))
+	copy(out, value)
+	return out, nil
 }
 
 // Put stores a key-value pair
@@ -107,8 +190,20 @@ func (s *JsonKV) Put(key []byte, value []byte) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.data[string(key)] = value
-	return s.save()
+	k := string(key)
+	prev, hadPrev := s.data[k]
+	cloned := make([]byte, len(value))
+	copy(cloned, value)
+	s.data[k] = cloned
+	if err := s.save(); err != nil {
+		if hadPrev {
+			s.data[k] = prev
+		} else {
+			delete(s.data, k)
+		}
+		return err
+	}
+	return nil
 }
 
 // Delete removes a key-value pair
@@ -116,8 +211,16 @@ func (s *JsonKV) Delete(key []byte) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	delete(s.data, string(key))
-	return s.save()
+	k := string(key)
+	prev, hadPrev := s.data[k]
+	delete(s.data, k)
+	if err := s.save(); err != nil {
+		if hadPrev {
+			s.data[k] = prev
+		}
+		return err
+	}
+	return nil
 }
 
 // Exists checks if a key exists
@@ -172,11 +275,10 @@ func (s *JsonKV) MapPrefixFunc(prefix []byte, f func([]byte, []byte) error) (map
 	searchKeys := s.Keys()
 
 	keys := make(map[string]bool)
-	prefixStr := string(prefix)
 
 	for _, kb := range searchKeys {
 		k := string(kb)
-		if strings.HasPrefix(k, prefixStr) {
+		if bytes.HasPrefix(kb, prefix) {
 			val, err := s.Get(kb)
 			if err != nil {
 				continue
