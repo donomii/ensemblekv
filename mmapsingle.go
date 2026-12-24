@@ -239,6 +239,10 @@ func (kv *MmapSingleKV) Get(key []byte) ([]byte, error) {
 	kv.mutex.RLock()
 	defer kv.mutex.RUnlock()
 
+	if kv.file == nil {
+		return nil, fmt.Errorf("store is closed")
+	}
+
 	offset, exists := kv.index[string(key)]
 	if !exists {
 		return nil, fmt.Errorf("key not found")
@@ -281,6 +285,10 @@ func (kv *MmapSingleKV) Put(key []byte, val []byte) error {
 	kv.mutex.Lock()
 	defer kv.mutex.Unlock()
 
+	if kv.file == nil {
+		return fmt.Errorf("store is closed")
+	}
+
 	return kv.writeEntry(key, val, false)
 }
 
@@ -295,6 +303,10 @@ func (kv *MmapSingleKV) Exists(key []byte) bool {
 func (kv *MmapSingleKV) Delete(key []byte) error {
 	kv.mutex.Lock()
 	defer kv.mutex.Unlock()
+
+	if kv.file == nil {
+		return fmt.Errorf("store is closed")
+	}
 
 	// Check if key exists
 	if _, exists := kv.index[string(key)]; !exists {
@@ -315,18 +327,23 @@ func (kv *MmapSingleKV) Flush() error {
 	kv.mutex.Lock()
 	defer kv.mutex.Unlock()
 
+	if kv.file == nil {
+		return fmt.Errorf("store is closed")
+	}
+
 	// Only sync a small region around recent writes for performance
 	// This is safe because we use MAP_SHARED
+	// Synchronously flush the complete written region and underlying file descriptor.
 	if kv.offset > 0 {
 		// Sync only the last 1MB or the used region, whichever is smaller
-		syncStart := int64(0)
-		if kv.offset > 1024*1024 {
-			syncStart = kv.offset - 1024*1024
-		}
-		syncRegion := kv.data[syncStart:kv.offset]
-		if err := unix.Msync(syncRegion, unix.MS_ASYNC); err != nil {
+		syncRegion := kv.data[:kv.offset]
+		if err := unix.Msync(syncRegion, unix.MS_SYNC); err != nil {
 			return fmt.Errorf("failed to msync: %w", err)
 		}
+	}
+
+	if err := kv.file.Sync(); err != nil {
+		return fmt.Errorf("failed to sync file: %w", err)
 	}
 
 	return nil
@@ -336,19 +353,33 @@ func (kv *MmapSingleKV) Close() error {
 	kv.mutex.Lock()
 	defer kv.mutex.Unlock()
 
+	if kv.file == nil {
+		return nil
+	}
+
 	// Sync all data before closing
-	if len(kv.data) > 0 {
-		unix.Msync(kv.data, unix.MS_SYNC)
+	if kv.offset > 0 && len(kv.data) >= int(kv.offset) {
+		if err := unix.Msync(kv.data[:kv.offset], unix.MS_SYNC); err != nil {
+			return fmt.Errorf("failed to msync on close: %w", err)
+		}
 	}
 
 	// Unmap
-	if err := syscall.Munmap(kv.data); err != nil {
-		return fmt.Errorf("failed to munmap: %w", err)
+	var munmapErr error
+	if kv.data != nil {
+		munmapErr = syscall.Munmap(kv.data)
+		kv.data = nil
 	}
 
 	// Close file
-	if err := kv.file.Close(); err != nil {
-		return fmt.Errorf("failed to close file: %w", err)
+	closeErr := kv.file.Close()
+	kv.file = nil
+
+	if munmapErr != nil {
+		return fmt.Errorf("failed to munmap: %w", munmapErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close file: %w", closeErr)
 	}
 
 	return nil
