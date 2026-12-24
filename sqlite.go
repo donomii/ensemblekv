@@ -1,6 +1,7 @@
 package ensemblekv
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -60,6 +61,9 @@ func NewSQLiteKVStore(directory string, blockSize, fileSize int64) (*SQLiteKV, e
 }
 
 func (s *SQLiteKV) Put(key, value []byte) error {
+	if value == nil {
+		value = []byte{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -85,10 +89,13 @@ func (s *SQLiteKV) Get(key []byte) ([]byte, error) {
 	var value []byte
 	err := s.db.QueryRow(`SELECT value FROM kv_store WHERE key = ?`, string(key)).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("key not found")
+		return nil, errKeyNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sqlite get: %w", err)
+	}
+	if value == nil {
+		return []byte{}, nil
 	}
 	return value, nil
 }
@@ -209,29 +216,30 @@ func (s *SQLiteKV) KeyHistory(key []byte) ([][]byte, error) {
 func (s *SQLiteKV) MapPrefixFunc(prefix []byte, f func([]byte, []byte) error) (map[string]bool, error) {
 
 	// SQLite supports LIKE operator for prefix matching
-	prefixStr := string(prefix) + "%"
-	rows, err := s.getRows(`SELECT key, value FROM kv_store WHERE key LIKE ?`, prefixStr)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite prefix query: %w", err)
-	}
-	defer rows.Close()
-
+	// Snapshot keys and match raw prefix bytes literally so '%', '_', NUL, and non-UTF-8
+	// bytes are handled safely without holding the lock across user callbacks.
 	visited := make(map[string]bool)
+	keys, err := s.List()
+	if err != nil {
+		return visited, err
+	}
 
-	for rows.Next() {
-		var k string
-		var v []byte
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, fmt.Errorf("sqlite prefix scan: %w", err)
+	for _, k := range keys {
+		kb := []byte(k)
+		if !bytes.HasPrefix(kb, prefix) {
+			continue
 		}
-		if err := f([]byte(k), v); err != nil {
+		v, err := s.Get(kb)
+		if errors.Is(err, errKeyNotFound) {
+			continue
+		}
+		if err != nil {
 			return visited, err
 		}
 		visited[k] = true
-	}
-
-	if err := rows.Err(); err != nil {
-		return visited, fmt.Errorf("sqlite prefix rows: %w", err)
+		if err := f(kb, v); err != nil {
+			return visited, err
+		}
 	}
 
 	return visited, nil
