@@ -49,6 +49,7 @@ This file contains the core implementation of the LSM store, including:
 package ensemblekv
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -124,6 +125,11 @@ func NewLinelsm(
 
 	// Load or initialize metadata
 	if err := store.loadMetadata(); err != nil {
+		for _, tier := range store.tiers {
+			for _, s := range tier {
+				_ = s.Close()
+			}
+		}
 		return nil, fmt.Errorf("failed to load metadata: %w", err)
 	}
 
@@ -139,12 +145,20 @@ func (l *Linelsm) getOrCreateActiveStore(tier int) (KvLike, error) {
 	}
 
 	if len(l.tiers[tier]) == 0 {
-		storePath := filepath.Join(l.directory, fmt.Sprintf("tier-%d-store-%d", tier, time.Now().UnixNano()))
+		storeID := fmt.Sprintf("tier-%d-store-%d", tier, time.Now().UnixNano())
+		storePath := filepath.Join(l.directory, storeID)
 		newStore, err := l.createStore(storePath, l.blockSize, l.fileSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create store: %w", err)
 		}
 		l.tiers[tier] = append(l.tiers[tier], newStore)
+		l.metadata.Tiers[tier].StoreIds = append(l.metadata.Tiers[tier].StoreIds, storeID)
+		if err := l.saveMetadata(); err != nil {
+			l.tiers[tier] = nil
+			l.metadata.Tiers[tier].StoreIds = nil
+			_ = newStore.Close()
+			return nil, fmt.Errorf("failed to save tier %d metadata: %w", tier, err)
+		}
 	}
 	return l.tiers[tier][0], nil
 }
@@ -163,18 +177,18 @@ func (l *Linelsm) Put(key, value []byte) error {
 		return fmt.Errorf("failed to get active store: %w", err)
 	}
 
+	// Store with data prefix.
+	dataKey := append([]byte(dataPrefix), key...)
+	if err := activeStore.Put(dataKey, value); err != nil {
+		return fmt.Errorf("failed to put data: %w", err)
+	}
+
 	// Remove any existing tombstone when putting new data.
 	tombstoneKey := append([]byte(tombstonePrefix), key...)
 	if activeStore.Exists(tombstoneKey) {
 		if err := activeStore.Delete(tombstoneKey); err != nil {
 			return fmt.Errorf("failed to remove tombstone: %w", err)
 		}
-	}
-
-	// Store with data prefix.
-	dataKey := append([]byte(dataPrefix), key...)
-	if err := activeStore.Put(dataKey, value); err != nil {
-		return fmt.Errorf("failed to put data: %w", err)
 	}
 
 	// Check if we need to trigger a flush on Tier 0.
@@ -197,40 +211,23 @@ func (l *Linelsm) Get(key []byte) ([]byte, error) {
 	dataKey := append([]byte(dataPrefix), key...)
 	tombstoneKey := append([]byte(tombstonePrefix), key...)
 
-	var latestValue []byte
-	var foundValue bool
-	var tombstoneFound bool
-
 	// Search through all tiers from newest to oldest.
 	for i := 0; i < len(l.tiers); i++ {
 		for _, store := range l.tiers[i] {
 			// Check for tombstone.
 			if store.Exists(tombstoneKey) {
-				tombstoneFound = true
-				break
+				return nil, fmt.Errorf("key deleted")
 			}
 
 			// Look for value if we haven't found one yet.
-			if !foundValue {
-				if value, err := store.Get(dataKey); err == nil {
-					latestValue = value
-					foundValue = true
-					break
-				}
+			if value, err := store.Get(dataKey); err == nil {
+				return value, nil
 			}
 		}
-
-		// If a tombstone is found, consider the key deleted.
-		if tombstoneFound {
-			return nil, fmt.Errorf("key deleted")
-		}
 	}
 
-	if !foundValue {
-		return nil, fmt.Errorf("key not found")
-	}
-
-	return latestValue, nil
+	// If a tombstone is found, consider the key deleted.
+	return nil, fmt.Errorf("key not found")
 }
 
 // Delete marks a key as deleted by inserting a tombstone.
@@ -247,7 +244,7 @@ func (l *Linelsm) Delete(key []byte) error {
 
 	// Insert tombstone.
 	tombstoneKey := append([]byte(tombstonePrefix), key...)
-	if err := activeStore.Put(tombstoneKey, nil); err != nil {
+	if err := activeStore.Put(tombstoneKey, []byte{1}); err != nil {
 		return fmt.Errorf("failed to put tombstone: %w", err)
 	}
 
@@ -263,8 +260,8 @@ func (l *Linelsm) Delete(key []byte) error {
 
 // Exists checks if a key exists and is not tombstoned.
 func (l *Linelsm) Exists(key []byte) bool {
-	data, err := l.Get(key)
-	return err == nil && data != nil
+	_, err := l.Get(key)
+	return err == nil
 }
 
 // Flush triggers an immediate flush (merge) of all tiers.
@@ -277,21 +274,55 @@ func (l *Linelsm) Flush() error {
 			return fmt.Errorf("failed to flush tier %d: %w", tier, err)
 		}
 	}
+	for _, tier := range l.tiers {
+		for _, store := range tier {
+			if err := store.Flush(); err != nil {
+				return fmt.Errorf("failed to flush backing store: %w", err)
+			}
+		}
+	}
 	return nil
 }
 
-func (l *Linelsm) Keys() [][]byte {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
+func (l *Linelsm) snapshotKeyStates() map[string]bool {
+	l.mutex.RLock()
+	defer l.mutex.RUnlock()
 
-	keys := make([][]byte, 0)
-	for tier := 0; tier < len(l.tiers); tier++ {
-		for _, store := range l.tiers[tier] {
+	states := make(map[string]bool)
+	for _, tier := range l.tiers {
+		for _, store := range tier {
 			subKeys := store.Keys()
-			keys = append(keys, subKeys...)
+			for _, sk := range subKeys {
+				ks := string(sk)
+				if strings.HasPrefix(ks, tombstonePrefix) {
+					orig := ks[len(tombstonePrefix):]
+					if _, seen := states[orig]; !seen {
+						states[orig] = false
+					}
+				}
+			}
+			for _, sk := range subKeys {
+				ks := string(sk)
+				if strings.HasPrefix(ks, dataPrefix) {
+					orig := ks[len(dataPrefix):]
+					if _, seen := states[orig]; !seen {
+						states[orig] = true
+					}
+				}
+			}
 		}
 	}
+	return states
+}
 
+func (l *Linelsm) Keys() [][]byte {
+	states := l.snapshotKeyStates()
+	keys := make([][]byte, 0, len(states))
+	for k, live := range states {
+		if live {
+			keys = append(keys, []byte(k))
+		}
+	}
 	return keys
 }
 
@@ -311,7 +342,7 @@ func (l *Linelsm) shouldFlushTier(tier int) bool {
 
 // flushTier merges data from the given tier into the next tier.
 func (l *Linelsm) flushTier(tier int) error {
-	if tier+1 >= len(l.tiers) {
+	if tier+1 >= len(l.tiers) || len(l.tiers[tier]) == 0 {
 		return nil // No higher tier to flush into.
 	}
 
@@ -322,26 +353,34 @@ func (l *Linelsm) flushTier(tier int) error {
 	}
 
 	// Merge all stores in the current tier into the next tier.
-	for _, store := range l.tiers[tier] {
-		if err := l.mergeStore(store, nextTierStore); err != nil {
+	for idx := len(l.tiers[tier]) - 1; idx >= 0; idx-- {
+		if err := l.mergeStore(l.tiers[tier][idx], nextTierStore); err != nil {
 			return fmt.Errorf("failed to merge store: %w", err)
 		}
 	}
-
-	// Close and clean up old stores.
-	for _, store := range l.tiers[tier] {
-		if err := store.Close(); err != nil {
-			return fmt.Errorf("failed to close store: %w", err)
-		}
+	if err := nextTierStore.Flush(); err != nil {
+		return fmt.Errorf("failed to flush merged tier store: %w", err)
 	}
 
-	// Clear the current tier.
-	l.tiers[tier] = nil
+	prevIDs := l.metadata.Tiers[tier].StoreIds
+	l.metadata.Tiers[tier].StoreIds = nil
 
 	// Update metadata.
 	l.metadata.LastFlush = time.Now()
 	if err := l.saveMetadata(); err != nil {
+		l.metadata.Tiers[tier].StoreIds = prevIDs
 		return fmt.Errorf("failed to save metadata: %w", err)
+	}
+
+	// Clear the current tier.
+	oldStores := l.tiers[tier]
+	l.tiers[tier] = nil
+
+	// Close and clean up old stores.
+	for _, store := range oldStores {
+		if err := store.Close(); err != nil {
+			return fmt.Errorf("failed to close store: %w", err)
+		}
 	}
 
 	return nil
@@ -358,7 +397,15 @@ func (l *Linelsm) mergeStore(from, to KvLike) error {
 		if strings.HasPrefix(keyStr, tombstonePrefix) {
 			originalKey := strings.TrimPrefix(keyStr, tombstonePrefix)
 			processedKeys[originalKey] = true
-			return to.Put(k, v)
+			if err := to.Put(k, v); err != nil {
+				return err
+			}
+			dataKey := []byte(dataPrefix + originalKey)
+			if to.Exists(dataKey) {
+				if err := to.Delete(dataKey); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -374,7 +421,15 @@ func (l *Linelsm) mergeStore(from, to KvLike) error {
 			// Only copy data if the key wasn't tombstoned.
 			if !processedKeys[originalKey] {
 				processedKeys[originalKey] = true
-				return to.Put(k, v)
+				if err := to.Put(k, v); err != nil {
+					return err
+				}
+				tombKey := []byte(tombstonePrefix + originalKey)
+				if to.Exists(tombKey) {
+					if err := to.Delete(tombKey); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		return nil
@@ -385,19 +440,19 @@ func (l *Linelsm) mergeStore(from, to KvLike) error {
 
 // MapFunc applies a function to every key-value pair in all tiers.
 func (l *Linelsm) MapFunc(f func([]byte, []byte) error) (map[string]bool, error) {
-	l.mutex.RLock()
-	defer l.mutex.RUnlock()
-
-	visited := make(map[string]bool)
-	for _, tier := range l.tiers {
-		for _, store := range tier {
-			_, err := store.MapFunc(func(k, v []byte) error {
-				visited[string(k)] = true
-				return f(k, v)
-			})
-			if err != nil {
-				return nil, err
-			}
+	states := l.snapshotKeyStates()
+	visited := make(map[string]bool, len(states))
+	for key, live := range states {
+		if !live {
+			continue
+		}
+		val, err := l.Get([]byte(key))
+		if err != nil {
+			continue
+		}
+		visited[key] = true
+		if err := f([]byte(key), val); err != nil {
+			return visited, err
 		}
 	}
 	return visited, nil
@@ -406,11 +461,23 @@ func (l *Linelsm) MapFunc(f func([]byte, []byte) error) (map[string]bool, error)
 // loadMetadata reads the store metadata from disk.
 func (l *Linelsm) loadMetadata() error {
 	path := filepath.Join(l.directory, metadataFile)
+	initEmptyTiers := func() []TierMetadata {
+		tiers := make([]TierMetadata, len(l.tiers))
+		for i := range tiers {
+			tiers[i].Level = i
+		}
+		return tiers
+	}
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if err := l.rejectOrphanTierDirs(); err != nil {
+				return err
+			}
 			// Initialize new metadata.
 			l.metadata = StoreMetadata{
+				Tiers:        initEmptyTiers(),
 				MaxTierSizes: l.maxTierSizes,
 				LastFlush:    time.Now(),
 			}
@@ -422,7 +489,50 @@ func (l *Linelsm) loadMetadata() error {
 	if err := json.Unmarshal(data, &l.metadata); err != nil {
 		return fmt.Errorf("failed to unmarshal metadata: %w", err)
 	}
+	if len(l.metadata.Tiers) == 0 {
+		if err := l.rejectOrphanTierDirs(); err != nil {
+			return err
+		}
+	}
 
+	loaded := l.metadata.Tiers
+	l.metadata.Tiers = initEmptyTiers()
+	seenStores := make(map[string]bool)
+	for _, tm := range loaded {
+		if tm.Level < 0 || tm.Level >= len(l.tiers) {
+			return fmt.Errorf("invalid tier level %d in %s", tm.Level, path)
+		}
+		for _, storeID := range tm.StoreIds {
+			if filepath.Base(storeID) != storeID || seenStores[storeID] {
+				return fmt.Errorf("invalid or duplicate tier store ID %q", storeID)
+			}
+			seenStores[storeID] = true
+			storePath := filepath.Join(l.directory, storeID)
+			if _, statErr := os.Stat(storePath); statErr != nil {
+				return fmt.Errorf("missing tier %d store %q: %w", tm.Level, storeID, statErr)
+			}
+			st, openErr := l.createStore(storePath, l.blockSize, l.fileSize)
+			if openErr != nil {
+				return fmt.Errorf("open tier %d store %q: %w", tm.Level, storeID, openErr)
+			}
+			l.tiers[tm.Level] = append(l.tiers[tm.Level], st)
+		}
+		l.metadata.Tiers[tm.Level] = tm
+	}
+
+	return nil
+}
+
+func (l *Linelsm) rejectOrphanTierDirs() error {
+	entries, err := os.ReadDir(l.directory)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "tier-") {
+			return fmt.Errorf("unreferenced tier directory %q found without metadata", e.Name())
+		}
+	}
 	return nil
 }
 
@@ -434,7 +544,23 @@ func (l *Linelsm) saveMetadata() error {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
-	return os.WriteFile(path, data, 0644)
+	tmpPath := path + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 // Close shuts down the store gracefully by flushing all tiers,
@@ -501,39 +627,18 @@ func (l *Linelsm) KeyHistory(key []byte) ([][]byte, error) {
 }
 
 func (l *Linelsm) MapPrefixFunc(prefix []byte, f func([]byte, []byte) error) (map[string]bool, error) {
-	l.mutex.RLock()
-	defer l.mutex.RUnlock()
-
-	keys := make(map[string]bool)
-
 	// Linelsm stores keys with data prefix "d:", so we need to handle this
-	dataPrefixedKey := append([]byte(dataPrefix), prefix...)
-
 	// Check all tiers
-	for _, tier := range l.tiers {
-		for _, store := range tier {
-			subKeys, err := store.MapPrefixFunc(dataPrefixedKey, func(k, v []byte) error {
-				// Remove the data prefix to get original key
-				if len(k) > len(dataPrefix) {
-					originalKey := k[len(dataPrefix):]
-					keys[string(originalKey)] = true
-					return f(originalKey, v)
-				}
-				return nil
-			})
-			if err != nil {
-				return keys, err
-			}
-			// Merge sub keys (though we already processed them above)
-			for k, v := range subKeys {
-				// Remove data prefix for the key map
-				if strings.HasPrefix(k, dataPrefix) {
-					originalKey := strings.TrimPrefix(k, dataPrefix)
-					keys[originalKey] = v
-				}
-			}
+	// Remove the data prefix to get original key
+	// Merge sub keys (though we already processed them above)
+	// Remove data prefix for the key map
+	keys := make(map[string]bool)
+	_, err := l.MapFunc(func(k, v []byte) error {
+		if bytes.HasPrefix(k, prefix) {
+			keys[string(k)] = true
+			return f(k, v)
 		}
-	}
-
-	return keys, nil
+		return nil
+	})
+	return keys, err
 }
