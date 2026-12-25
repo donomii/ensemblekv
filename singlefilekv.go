@@ -163,6 +163,13 @@ func (lsm *SingleFileLSM) initializeNewFile(file *os.File) error {
 	return file.Sync()
 }
 
+func crc32KeyVal(key, val []byte) uint32 {
+	h := crc32.NewIEEE()
+	_, _ = h.Write(key)
+	_, _ = h.Write(val)
+	return h.Sum32()
+}
+
 // loadFromDisk loads the header and recovers from WAL
 func (lsm *SingleFileLSM) loadFromDisk() error {
 	// Read header
@@ -206,10 +213,7 @@ func (lsm *SingleFileLSM) loadFromDisk() error {
 	}
 
 	// Clear WAL after successful recovery
-	lsm.walSize = 0
-	if err := lsm.syncHeader(); err != nil {
-		return fmt.Errorf("failed to sync header after recovery: %w", err)
-	}
+	// Keep lsm.walSize intact until flushMemTable persists recovered entries to an SSTable.
 
 	return nil
 }
@@ -333,6 +337,10 @@ func (lsm *SingleFileLSM) replayWAL() error {
 
 // readWALEntry reads a single WAL entry from the given offset
 func (lsm *SingleFileLSM) readWALEntry(offset int64) (*walEntry, int, error) {
+	if offset < lsm.walOffset || offset > lsm.sstableOffset-walEntryHeaderSize {
+		return nil, 0, fmt.Errorf("WAL header offset %d outside reserved region [%d, %d)", offset, lsm.walOffset, lsm.sstableOffset)
+	}
+
 	// Read header
 	headerBuf := make([]byte, walEntryHeaderSize)
 	if _, err := lsm.file.ReadAt(headerBuf, offset); err != nil {
@@ -352,6 +360,13 @@ func (lsm *SingleFileLSM) readWALEntry(offset int64) (*walEntry, int, error) {
 	}
 	if entry.valLen < -1 || entry.valLen > maxValueSize {
 		return nil, 0, fmt.Errorf("invalid value length: %d", entry.valLen)
+	}
+	entrySize := int64(walEntryHeaderSize) + entry.keyLen
+	if entry.valLen > 0 {
+		entrySize += entry.valLen
+	}
+	if entrySize > lsm.sstableOffset-offset {
+		return nil, 0, fmt.Errorf("WAL entry at %d (%d bytes) exceeds reserved WAL end %d", offset, entrySize, lsm.sstableOffset)
 	}
 
 	// Read key
@@ -373,8 +388,7 @@ func (lsm *SingleFileLSM) readWALEntry(offset int64) (*walEntry, int, error) {
 	}
 
 	// Verify checksum
-	checksumData := append(entry.key, entry.value...)
-	computedChecksum := uint64(crc32.ChecksumIEEE(checksumData))
+	computedChecksum := uint64(crc32KeyVal(entry.key, entry.value))
 	if computedChecksum != entry.checksum {
 		return nil, 0, fmt.Errorf("WAL entry checksum mismatch")
 	}
@@ -491,8 +505,7 @@ func (lsm *SingleFileLSM) searchSSTable(meta *sstableMetadata, key []byte) ([]by
 			}
 
 			// Verify checksum
-			checksumData := append(entryKey, entryValue...)
-			computedChecksum := uint64(crc32.ChecksumIEEE(checksumData))
+			computedChecksum := uint64(crc32KeyVal(entryKey, entryValue))
 			if computedChecksum != checksum {
 				return nil, false, fmt.Errorf("extent checksum mismatch")
 			}
@@ -565,6 +578,21 @@ func (lsm *SingleFileLSM) Delete(key []byte) error {
 
 // appendToWAL appends an entry to the write-ahead log
 func (lsm *SingleFileLSM) appendToWAL(key []byte, value []byte) error {
+	if len(key) == 0 || int64(len(key)) > maxKeySize {
+		return fmt.Errorf("invalid key length %d: expected 1..%d", len(key), maxKeySize)
+	}
+	if int64(len(value)) > maxValueSize {
+		return fmt.Errorf("invalid value length %d: max %d", len(value), maxValueSize)
+	}
+
+	entrySize := int64(walEntryHeaderSize) + int64(len(key))
+	if value != nil {
+		entrySize += int64(len(value))
+	}
+	if err := lsm.ensureWALSpace(entrySize); err != nil {
+		return err
+	}
+
 	entry := &walEntry{
 		keyLen: int64(len(key)),
 		key:    key,
@@ -578,8 +606,7 @@ func (lsm *SingleFileLSM) appendToWAL(key []byte, value []byte) error {
 	}
 
 	// Compute checksum
-	checksumData := append(key, value...)
-	entry.checksum = uint64(crc32.ChecksumIEEE(checksumData))
+	entry.checksum = uint64(crc32KeyVal(key, value))
 
 	// Write header
 	headerBuf := make([]byte, walEntryHeaderSize)
@@ -589,8 +616,13 @@ func (lsm *SingleFileLSM) appendToWAL(key []byte, value []byte) error {
 	binary.LittleEndian.PutUint32(headerBuf[24:28], entry.flags)
 
 	offset := lsm.walOffset + lsm.walSize
-	if _, err := lsm.file.WriteAt(headerBuf, offset); err != nil {
-		return err
+	// Zero the next header slot and sync payload before publishing this entry's header.
+	endOffset := offset + entrySize
+	if rem := lsm.sstableOffset - endOffset; rem > 0 {
+		sentinel := make([]byte, min(int64(walEntryHeaderSize), rem))
+		if _, err := lsm.file.WriteAt(sentinel, endOffset); err != nil {
+			return err
+		}
 	}
 
 	// Write key
@@ -605,18 +637,61 @@ func (lsm *SingleFileLSM) appendToWAL(key []byte, value []byte) error {
 		}
 	}
 
+	if err := lsm.file.Sync(); err != nil {
+		return err
+	}
+	if _, err := lsm.file.WriteAt(headerBuf, offset); err != nil {
+		return err
+	}
+
 	// Sync to disk (crash resistance)
 	if err := lsm.file.Sync(); err != nil {
 		return err
 	}
 
-	entrySize := int64(walEntryHeaderSize + len(key))
-	if value != nil {
-		entrySize += int64(len(value))
-	}
 	lsm.walSize += entrySize
 
 	return nil
+}
+
+func (lsm *SingleFileLSM) ensureWALSpace(entrySize int64) error {
+	capacity := lsm.sstableOffset - lsm.walOffset
+	if entrySize <= capacity-lsm.walSize {
+		return nil
+	}
+	if err := lsm.flushMemTable(); err != nil {
+		return fmt.Errorf("flush WAL before write: %w", err)
+	}
+	if entrySize <= capacity {
+		return nil
+	}
+	info, err := lsm.file.Stat()
+	if err != nil {
+		return err
+	}
+	prevWAL, prevSST := lsm.walOffset, lsm.sstableOffset
+	newWAL := max(info.Size(), lsm.sstableOffset)
+	newSST := newWAL + entrySize
+	if err := lsm.file.Truncate(newSST); err != nil {
+		return fmt.Errorf("grow WAL reservation to %d bytes: %w", entrySize, err)
+	}
+	lsm.walOffset, lsm.sstableOffset = newWAL, newSST
+	if err := lsm.syncHeader(); err != nil {
+		lsm.walOffset, lsm.sstableOffset = prevWAL, prevSST
+		return err
+	}
+	return nil
+}
+
+func (lsm *SingleFileLSM) clearWAL() error {
+	if lsm.walSize <= 0 {
+		return nil
+	}
+	zeros := make([]byte, min(int64(walEntryHeaderSize), lsm.walSize))
+	if _, err := lsm.file.WriteAt(zeros, lsm.walOffset); err != nil {
+		return err
+	}
+	return lsm.file.Sync()
 }
 
 // flushMemTable writes the memtable to a new SSTable
@@ -633,11 +708,11 @@ func (lsm *SingleFileLSM) flushMemTable() error {
 	sort.Strings(keys)
 
 	// Calculate SSTable offset
-	sstableStart := lsm.sstableOffset
-	if len(lsm.sstables) > 0 {
-		lastSSTable := &lsm.sstables[len(lsm.sstables)-1]
-		sstableStart = lastSSTable.offset + lastSSTable.size
+	info, err := lsm.file.Stat()
+	if err != nil {
+		return err
 	}
+	sstableStart := max(lsm.sstableOffset, info.Size())
 
 	// Write extents
 	offset := sstableStart
@@ -657,17 +732,15 @@ func (lsm *SingleFileLSM) flushMemTable() error {
 
 		// Build extent
 		var valLen int64
-		var checksumData []byte
+		var checksum uint64
 
 		if v == nil {
 			valLen = tombstoneMarker
-			checksumData = keyBytes
+			checksum = uint64(crc32KeyVal(keyBytes, nil))
 		} else {
 			valLen = int64(len(v))
-			checksumData = append(keyBytes, v...)
+			checksum = uint64(crc32KeyVal(keyBytes, v))
 		}
-
-		checksum := uint64(crc32.ChecksumIEEE(checksumData))
 
 		// Write extent header (checksum(8) + keyLen(8) + valLen(8))
 		binary.Write(buffer, binary.LittleEndian, checksum)
@@ -706,22 +779,30 @@ func (lsm *SingleFileLSM) flushMemTable() error {
 		checksum:   crc32.ChecksumIEEE(sstableData),
 	}
 
+	prevIndexOffset := lsm.indexOffset
 	lsm.sstables = append(lsm.sstables, meta)
 
 	// Update index
 	if err := lsm.writeIndex(); err != nil {
+		lsm.sstables = lsm.sstables[:len(lsm.sstables)-1]
+		lsm.indexOffset = prevIndexOffset
+		return err
+	}
+
+	// Update header
+	if err := lsm.syncHeader(); err != nil {
+		lsm.sstables = lsm.sstables[:len(lsm.sstables)-1]
+		lsm.indexOffset = prevIndexOffset
 		return err
 	}
 
 	// Clear memtable and WAL
+	if err := lsm.clearWAL(); err != nil {
+		return err
+	}
 	lsm.memTable = make(map[string][]byte)
 	lsm.memTableSize = 0
 	lsm.walSize = 0
-
-	// Update header
-	if err := lsm.syncHeader(); err != nil {
-		return err
-	}
 
 	return nil
 }
@@ -892,8 +973,7 @@ func (lsm *SingleFileLSM) iterateSSTable(meta *sstableMetadata, f func([]byte, [
 		}
 
 		// Verify checksum
-		checksumData := append(entryKey, entryValue...)
-		computedChecksum := uint64(crc32.ChecksumIEEE(checksumData))
+		computedChecksum := uint64(crc32KeyVal(entryKey, entryValue))
 		if computedChecksum != checksum {
 			// Skip corrupt entries
 			extentSize := int64(24) + keyLen + valLen
@@ -1008,7 +1088,8 @@ func (s *SingleFileLSM) Keys() [][]byte {
 	keysState := make(map[string]bool)
 
 	// Iterate SSTables from oldest to newest so newer entries win.
-	for i := 0; i < len(s.sstables); i++ {
+	// Visit newest SSTables first because iterateSSTable keeps the first version seen for each key.
+	for i := len(s.sstables) - 1; i >= 0; i-- {
 		meta := &s.sstables[i]
 		if err := s.iterateSSTable(meta, func(k, v []byte) error {
 			keysState[string(k)] = true
