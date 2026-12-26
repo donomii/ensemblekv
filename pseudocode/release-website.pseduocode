@@ -1,0 +1,4 @@
+Export committed HEAD as website/ensemblekv-v0.2.0-source.tar.gz.
+Build pure-Go (CGO_ENABLED=0) Universal 2 (arm64 and amd64) macOS 13+ executables for ensemblekv-tool from ./tool, apply and verify ad-hoc code signatures, and package website/ensemblekv-v0.2.0-macos-universal2.tar.gz.
+Cross-compile static Linux x86-64 and Linux arm64 ensemblekv-tool executables into website/ensemblekv-v0.2.0-linux-amd64.tar.gz and website/ensemblekv-v0.2.0-linux-arm64.tar.gz.
+Print SHA-256 digests and archive sizes and remove the temporary staging directory.

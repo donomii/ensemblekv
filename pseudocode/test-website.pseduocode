@@ -1,0 +1,9 @@
+Verification script `test-website.xsh`:
+
+1. Change working directory to `$XSH_SCRIPT_DIR`.
+2. Run `website/install.sh` against `ENSEMBLEKV_INSTALL_BASE=file://$XSH_SCRIPT_DIR/website` inside an isolated temporary `HOME`.
+3. Exercise `~/.local/bin/ensemblekv-tool` against a real `ensemble` (`-base extent`) store directory:
+   - Write two revisions of `build:42` (`queued` and `passed (177s)`).
+   - Extract historical revisions via `-keyhex 6275696c643a3432 -output <dir>` and verify both recovered `.txt` payloads match byte-for-byte.
+4. Run `website/install.sh` a second time with `ENSEMBLEKV_FROM_SOURCE=1` in another isolated `HOME` to verify the source-tarball build and self-test path.
+5. Remove temporary directories and exit 0.

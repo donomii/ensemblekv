@@ -59,3 +59,10 @@ Every store and manager implements `KvLike`:
 ### `EnsembleKv` (`ensemble.go`)
 - Hash-shards keys across `N` independent substores under `<directory>/<generation>/<0..N-1>` with metadata in `metadata.json` and per-shard mutex serialization (`runInSubstore` / `runInSubstoreWithErr`).
 - `ConcurrentCompact()` compacts one shard at a time into `<shard>.compacting` while foreground `Put`/`Delete` operations dual-write and mark touched keys under the shard lock so concurrent updates and deletions are never overwritten or resurrected by background copying. Validated replacements swap via `<shard>.old` with automatic rollback on error and startup recovery on reopen.
+
+## CLI & Website Distribution (`tool/`, `website/`, `release-website.xsh`, `test-website.xsh`)
+
+- `ensemblekv-tool` (`./tool`): Standalone CLI opening `ensemble`, `tree`, `star`, `line`, `extent`, `bolt`, `sqlite`, or `json` stores (`-dir`, `-type`, `-base`) to write values (`-key` / `-keyhex`, `-value` / `-value-file`) or inspect and dump retained revisions (`KeyHistory`, `-output`).
+- `release-website.xsh`: Exports `HEAD` source (`ensemblekv-v0.2.0-source.tar.gz`) and builds static `CGO_ENABLED=0` `ensemblekv-tool` release archives under `website/` for macOS Universal 2 (`arm64` + `amd64`, ad-hoc codesigned), Linux `amd64`, and Linux `arm64`.
+- `website/index.html` & `website/install.sh`: Static datasheet and POSIX `/bin/sh` SHA-256-verifying installer published at `https://ensemblekv.graubl.com/` (and `https://graubl.com/ensemblekv/`).
+- `test-website.xsh`: Verifies both prebuilt and `ENSEMBLEKV_FROM_SOURCE=1` installation paths of `website/install.sh` and tests multi-revision write + `KeyHistory` extraction with the installed `ensemblekv-tool` binary.

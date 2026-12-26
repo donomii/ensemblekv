@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EnsembleKV — Sharded &amp; tiered Go key-value engines for multi-terabyte stores</title>
+<meta name="description" content="Go key-value storage managers (consistent-hash sharding with live dual-write compaction, 16-way TreeLSM/StarLSM, 4-tier LineLSM) and crash-safe leaf engines built to scale past 300 GB toward 10 TB.">
+<style>
+:root{color-scheme:dark;--bg:#0f1214;--panel:#151a1d;--code:#0a0d0f;--ink:#f2f3ec;--soft:#b2bec0;--amber:#f0c674;--green:#9ef08a;--line:#2a3438;--mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
+header,main,footer{width:min(1200px,92%);margin:auto}
+header,footer,nav,.brand,.dl-links,.head-row{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header,footer,.head-row{justify-content:space-between}
+header{padding:18px 0;border-bottom:1px solid var(--line);font-size:15px}
+footer{padding:24px 0 40px;color:var(--soft);font-size:14px}
+a{color:inherit;text-underline-offset:4px;text-decoration-color:#5d6c70}
+a:hover,summary:hover{color:var(--green);text-decoration-color:currentColor}
+:focus-visible{outline:3px solid var(--amber);outline-offset:4px}
+nav a,.brand{text-decoration:none;font-weight:560}
+.brand{font:760 22px/1 var(--mono);letter-spacing:-.03em;color:var(--green)}
+section{padding:clamp(36px,4.6vw,60px) 0;border-bottom:1px solid var(--line)}
+h1,h2,h3,p,pre,dl,dd{margin:0}
+h1,h2,h3{line-height:1.12;letter-spacing:-.03em}
+h1{font:760 clamp(42px,5.2vw,72px)/1.02 var(--mono);margin:10px 0 14px}
+h2{font-size:clamp(23px,2.3vw,31px)}
+h3{font-size:17px;font-family:var(--mono);letter-spacing:-.01em;color:var(--amber)}
+p,dd,td{color:var(--soft)}
+code,pre,kbd,.meta,dt,th{font-family:var(--mono)}
+code{color:var(--ink);font-size:.91em}
+.meta{color:var(--amber);font-size:12.5px;letter-spacing:.07em;font-weight:650;text-transform:uppercase}
+.hero,.two{display:grid;grid-template-columns:1.05fr .95fr;gap:4.5%;align-items:start}
+.hero>*,article,.two>*{min-width:0}
+.lead{color:var(--ink);font-size:clamp(19px,1.75vw,23px);font-weight:620;letter-spacing:-.015em}
+.pitch p{margin-top:14px;max-width:59ch}
+.dl-box{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:clamp(18px,2.3vw,26px)}
+.dl-box h2{font-size:22px}
+.req{font:13px var(--mono);color:var(--soft)}
+.goget{margin-top:12px;padding:10px 13px;font-size:13px;user-select:all}
+button{font:650 14.5px system-ui;cursor:pointer;color:#0e1c12;border:0;border-radius:7px;background:var(--green);display:inline-flex;align-items:center;gap:10px;padding:11px 16px;margin:12px 0 8px}
+button:hover{background:#cbf8be}
+button svg{width:17px;height:17px;overflow:visible;fill:none;stroke:currentColor;stroke-width:1.9;flex-shrink:0}
+summary{cursor:pointer;color:var(--soft);font-size:14px;width:fit-content}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;background:var(--code);border:1px solid var(--line);border-radius:7px;font-size:13.5px;line-height:1.52;color:var(--ink);margin-top:10px}
+#command{user-select:all}
+.dl-links{margin-top:12px;gap:8px 16px;font-size:14.5px;font-weight:600}
+.dl-links a{color:var(--green)}
+.note{font-size:13.5px;margin-top:10px;line-height:1.45}
+.bins{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;margin-top:15px;padding-top:15px;border-top:1px solid var(--line);font-size:14.5px}
+.bins dt{color:var(--green);font-weight:700}
+.two{grid-template-columns:1fr 1fr;margin-top:22px}
+.code-card p{font-size:14.5px;margin-top:6px}
+.out{border-color:#233128;color:#c9e6c4;font-size:13px;margin-top:8px}
+.specs{display:grid;grid-template-columns:repeat(2,1fr);gap:26px 5%;margin-top:24px}
+.specs article p{margin-top:7px;font-size:15px}
+.table-wrap{margin-top:26px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.row{display:grid;grid-template-columns:185px 1fr 220px;gap:16px;padding:13px 16px;border-top:1px solid var(--line);font-size:14.5px}
+.row:first-child{border-top:0;background:var(--code);font-weight:650}
+.row .col-h{font-family:var(--mono);color:var(--ink);font-size:13.5px}
+.row .aspect{font-family:var(--mono);color:var(--amber);font-size:13.5px;font-weight:600}
+.row .perf{font-family:var(--mono);color:var(--ink);font-size:13px}
+@media(max-width:960px){
+.hero,.two,.specs{grid-template-columns:1fr;gap:28px}
+.row{grid-template-columns:1fr;gap:6px}
+.row.hdr{display:none}
+}
+@media(max-width:600px){
+header,footer,nav{gap:12px;font-size:14px}
+section{padding:30px 0}
+.bins{grid-template-columns:1fr;gap:3px}
+.bins dd{margin-bottom:8px}
+pre{padding:12px;font-size:13px}
+}
+</style>
+</head>
+<body>
+<header>
+<a class="brand" href="#top">EnsembleKV</a>
+<nav aria-label="Main"><a href="#download">Download</a><a href="#code">Go &amp; CLI</a><a href="#engines">Managers &amp; Engines</a><a href="https://graubl.com/">Graubl</a><a href="https://github.com/donomii/ensemblekv">GitHub ↗</a></nav>
+</header>
+<main id="top">
+<section class="hero">
+<div class="pitch">
+<div class="meta">Go library &amp; CLI · Linux · macOS · POSIX mmap · AGPLv3</div>
+<h1>EnsembleKV</h1>
+<p class="lead">Sharded and tiered key-value managers plus crash-safe leaf engines built to keep working past 300 GB.</p>
+<p>Most embedded KV stores—even reliable B+trees like BoltDB and SQLite—hit a wall around a few hundred gigabytes: free-list churn stalls writes, single-file compactions saturate disk I/O for hours, and an unclean shutdown leaves one huge file to recover. EnsembleKV separates key distribution from physical storage behind a single byte-slice <code>KvLike</code> interface so datasets can fan out across dozens or hundreds of bounded substores toward 10 TB.</p>
+<p>Pair a composite manager (consistent-hash sharding with live dual-write compaction, 16-way recursive hash splitting, or a 4-tier prefix LSM) with any leaf constructor: EnsembleKV's own append-only <code>ExtentKV</code>, CRC32-WAL <code>SingleFileLSM</code>, or <code>MAP_SHARED</code> <code>MmapSingleKV</code>, or thin pure-Go shims over BoltDB, SQLite, NuDB, Pudge, MegaPool, and S3.</p>
+</div>
+<div class="dl-box" id="download">
+<div class="head-row"><h2>EnsembleKV 0.2.0</h2><span class="req">Linux x86-64/arm64 · macOS 12+ Universal 2</span></div>
+<pre class="goget"><code>go get github.com/donomii/ensemblekv@latest</code></pre>
+<button id="copy" type="button"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></svg><span aria-live="polite">Copy CLI install command</span></button>
+<details id="inspect"><summary>View command</summary><pre><code id="command">curl -fsSL https://ensemblekv.graubl.com/install.sh | sh</code></pre></details>
+<div class="dl-links">
+<a href="ensemblekv-v0.2.0-macos-universal2.tar.gz" download>macOS Universal 2 (8.3 MB)</a>
+<a href="ensemblekv-v0.2.0-linux-amd64.tar.gz" download>Linux x86-64 (4.2 MB)</a>
+<a href="ensemblekv-v0.2.0-linux-arm64.tar.gz" download>Linux arm64 (3.8 MB)</a>
+<a href="ensemblekv-v0.2.0-source.tar.gz" download>Source (108 KB)</a>
+<a href="install.sh">install.sh</a>
+</div>
+<p class="note">Verifies SHA-256 and installs static <code>CGO_ENABLED=0</code> <code>ensemblekv-tool</code> into <code>~/.local/bin</code> (falls back to building from the verified source archive when Go is installed on other POSIX hosts). macOS binary is ad-hoc signed, not notarized (<a href="https://support.apple.com/en-us/102445">Gatekeeper note ↗</a>).</p>
+<dl class="bins">
+<dt>Go pkg</dt><dd><code>KvLike</code> interface across 4 distribution managers and 10 leaf backends; compiles with <code>CGO_ENABLED=0</code> (including SQLite via <code>modernc.org/sqlite</code>).</dd>
+<dt>CLI</dt><dd><code>ensemblekv-tool</code> writes keys or extracts every retained revision (<code>KeyHistory</code>) from <code>ensemble</code>, <code>tree</code>, <code>star</code>, <code>line</code>, <code>extent</code>, <code>bolt</code>, <code>sqlite</code>, or <code>json</code> store directories.</dd>
+</dl>
+</div>
+</section>
+
+<section id="code">
+<h2>Embedding in Go &amp; inspecting from the shell</h2>
+<div class="two">
+<div class="code-card">
+<h3>1. 16-shard ExtentKV with live dual-write compaction</h3>
+<p><code>MapFunc</code> and <code>MapPrefixFunc</code> snapshot live keys without holding shard mutexes, so callbacks can read or mutate the store without deadlocking while <code>ConcurrentCompact()</code> reclaims dead append-only revisions shard by shard.</p>
+<pre><code>store, err := ensemblekv.NewEnsembleKv(
+    "/var/lib/jobs", 16, 4096, 100_000, 1&lt;&lt;30, ensemblekv.ExtentCreator,
+)
+if err != nil {
+    log.Fatal(err)
+}
+defer store.Close()
+
+_ = store.Put([]byte("job:42"), []byte("queued"))
+_ = store.Put([]byte("job:42"), []byte("passed"))
+_ = store.Put([]byte("job:43"), []byte("running"))
+
+hist, _ := store.KeyHistory([]byte("job:42"))
+fmt.Printf("before compact: %d revisions (%s -&gt; %s)\n", len(hist), hist[0], hist[1])
+
+if err := store.ConcurrentCompact(); err != nil {
+    log.Fatal(err)
+}
+hist, _ = store.KeyHistory([]byte("job:42"))
+_, _ = store.MapPrefixFunc([]byte("job:"), func(k, v []byte) error {
+    fmt.Printf("%s = %s\n", k, v)
+    return nil
+})
+fmt.Printf("after compact:  %d revision (%s)\n", len(hist), hist[0])</code></pre>
+<pre class="out"><code>before compact: 2 revisions (queued -&gt; passed)
+job:43 = running
+job:42 = passed
+after compact:  1 revision (passed)</code></pre>
+</div>
+
+<div class="code-card">
+<h3>2. Writing &amp; recovering historical revisions via CLI</h3>
+<p>Append-only and LSM backends retain prior values until compaction. <code>ensemblekv-tool</code> inspects a store offline and dumps every revision of a key to <code>.bin</code> (plus <code>.txt</code> when &ge;80% printable ASCII).</p>
+<pre><code>$ ensemblekv-tool -dir ./jobs -type ensemble -base extent \
+    -key "build:42" -value "queued"
+Successfully set value for key 6275696c643a3432 (6 bytes)
+
+$ ensemblekv-tool -dir ./jobs -type ensemble -base extent \
+    -key "build:42" -value "passed (177s)"
+Successfully set value for key 6275696c643a3432 (13 bytes)
+
+$ ensemblekv-tool -dir ./jobs -type ensemble -base extent \
+    -keyhex 6275696c643a3432 -output ./recovered</code></pre>
+<pre class="out"><code>Found 2 values for key 6275696c643a3432
+
+--- Value #1 ---
+Full value: 717565756564
+As text: queued
+
+--- Value #2 ---
+Full value: 70617373656420283137377329
+As text: passed (177s)
+Saved value 1 to ./recovered/6275696c643a3432value1.bin
+Saved value 2 to ./recovered/6275696c643a3432value2.bin</code></pre>
+</div>
+</div>
+</section>
+
+<section id="engines">
+<h2>Composite managers &amp; leaf storage engines</h2>
+<div class="specs">
+<article>
+<h3>EnsembleKv (consistent-hash shards)</h3>
+<p>Distributes keys across <code>N</code> substores under <code>&lt;dir&gt;/&lt;gen&gt;/&lt;0..N-1&gt;</code> with per-shard locks and periodic background flushing. <code>ConcurrentCompact()</code> copies each shard into <code>&lt;shard&gt;.compacting</code> while foreground <code>Put</code> and <code>Delete</code> calls dual-write and record touched keys so concurrent mutations are never overwritten or resurrected; swaps atomically through <code>&lt;shard&gt;.old</code> with automatic rollback and reopen recovery.</p>
+</article>
+<article>
+<h3>TreeLSM &amp; StarLSM (16-way recursive split)</h3>
+<p>Starts narrow and splits any substore that crosses its size cap into 16 hex child directories (<code>0</code>–<code>f</code>) by key hash. Once a parent splits, it flips <code>isReadOnly = true</code> and routes <code>Get</code>, <code>Delete</code>, and <code>Keys()</code> authoritatively to child stores so stale pre-split ancestor copies never resurface.</p>
+</article>
+<article>
+<h3>Linelsm (4-tier prefix LSM)</h3>
+<p>Maintains four tiered substores encoding user records as <code>d:&lt;key&gt;</code> and tombstones as <code>t:&lt;key&gt;</code>, persisting active tier IDs atomically via <code>metadata.json</code>. Reads and iterations resolve newest-first and strip internal markers; tier merges purge superseded opposite markers in the destination tier.</p>
+</article>
+<article>
+<h3>KvLike data invariants</h3>
+<p>Empty byte slices (<code>[]byte{}</code>) are valid live values distinct from missing or deleted keys across every engine. <code>MapPrefixFunc</code> matches literal byte prefixes without wildcard expansion (even on <code>SQLiteKV</code>, avoiding SQL <code>LIKE</code> <code>%</code>/<code>_</code> traps), and arbitrary binary keys round-trip without UTF-8 corruption.</p>
+</article>
+</div>
+
+<div class="table-wrap" role="region" aria-label="Leaf engines, crash recovery, and measured throughput">
+<div class="row hdr"><span class="col-h">Leaf Engine</span><span class="col-h">On-disk format &amp; crash recovery</span><span class="col-h">70/30 R/W (Apple Silicon)</span></div>
+<div class="row"><span class="aspect">MmapSingleKV</span><span>Append-only <code>data.log</code> mapped <code>MAP_SHARED</code> (POSIX <code>unix.Mmap</code>) with 16-byte headers (<code>timestamp + keyLen + valLen</code>, <code>0xFFFFFFFF</code> tombstone). <code>Flush()</code> syncs via <code>MS_SYNC</code> + <code>fsync</code>.</span><span class="perf">396k ops/s direct<br>87.5k ops/s sharded</span></div>
+<div class="row"><span class="aspect">ExtentKeyValStore</span><span>Append-only <code>keys.dat</code> + <code>values.dat</code> paired with big-endian <code>int64</code> cumulative end-offset <code>keys.index</code> + <code>values.index</code> (negative offset = tombstone). On open, truncates all 4 files together to the longest common monotonic prefix within physical file sizes.</span><span class="perf">7,498 ops/s direct<br>3,816 ops/s sharded</span></div>
+<div class="row"><span class="aspect">SQLiteKV</span><span>Pure-Go <code>modernc.org/sqlite</code> key-value table with literal byte-range prefix queries; sharding eliminates single-file writer contention on large datasets.</span><span class="perf">2,546 ops/s direct<br>2,457 ops/s sharded</span></div>
+<div class="row"><span class="aspect">BoltDbShim</span><span><code>go.etcd.io/bbolt</code> B+tree copying values safely inside <code>View</code> transactions. Per-write ACID <code>fsync</code> dominates single-key ops; sharding caps per-file B+tree depth and free-list fragmentation past hundreds of GB.</span><span class="perf">9.5 ops/s sync-tx<br>(per-write fsync)</span></div>
+<div class="row"><span class="aspect">SingleFileLSM</span><span>Single <code>"LSMF"</code> v1 file: 4 KiB CRC32 header, pre-zeroed sentinel WAL synced before entry headers, immutable sorted SSTable extents, and trailing min/max index. Replays valid WAL entries on open before zeroing the WAL on memtable flush.</span><span class="perf">8.8 ops/s sync-WAL<br>(per-write fsync)</span></div>
+<div class="row"><span class="aspect">JsonKV · NuDB · Pudge · MegaPool · S3</span><span>Atomic temp-file + <code>rename</code> sorted Base64 JSON (<code>JsonKV</code>), append-only hash files (<code>gonudb</code>), <code>pudge</code>, POSIX mmap slab tree (<code>MegaPool</code>), and S3 object-prefix storage (<code>S3Shim</code>).</span><span class="perf">Backend / network bound</span></div>
+</div>
+</section>
+</main>
+<footer><span>EnsembleKV</span><nav><a href="https://graubl.com/">graubl.com</a><a href="https://github.com/donomii/ensemblekv/blob/main/SPEC.md">SPEC.md ↗</a><a href="https://github.com/donomii/ensemblekv/blob/main/tool/tool.go">ensemblekv-tool ↗</a><a href="https://github.com/donomii/ensemblekv">AGPL-3.0 · GitHub ↗</a></nav></footer>
+<script>
+const copy = document.getElementById("copy");
+const command = document.getElementById("command");
+copy.addEventListener("click", async () => {
+    const label = copy.querySelector("span");
+    try {
+        await navigator.clipboard.writeText(command.textContent);
+        label.textContent = "Copied";
+    } catch {
+        document.getElementById("inspect").open = true;
+        window.getSelection().selectAllChildren(command);
+        label.textContent = "Press ⌘C to copy";
+    }
+});
+</script>
+</body>
+</html>

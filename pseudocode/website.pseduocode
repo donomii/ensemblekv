@@ -1,0 +1,10 @@
+Static product datasheet and installer under `website/` for `https://ensemblekv.graubl.com/` and `https://graubl.com/ensemblekv/`:
+
+1. `website/index.html`:
+   - Top hero split with platform/license metadata (`Go library & CLI · Linux · macOS · POSIX mmap · AGPLv3`), technical motivation (pushing past the ~300 GB single-store ceiling toward 10 TB datasets by pairing sharding/tiering managers with swappable `KvLike` leaf engines), and immediate `#download` panel (`go get github.com/donomii/ensemblekv@latest`, copyable `curl -fsSL https://ensemblekv.graubl.com/install.sh | sh`, and direct links to macOS Universal 2, Linux x86-64, Linux arm64, source `tar.gz`, and `install.sh`).
+   - Verified Go embedding example (`NewEnsembleKv(..., ExtentCreator)`, `Put`, `KeyHistory`, `ConcurrentCompact()`, `MapPrefixFunc`) paired with a verified `ensemblekv-tool` CLI session writing and extracting historical revisions.
+   - Technical breakdown of the 4 composite managers (`EnsembleKv`, `Linelsm`, `TreeLSM`, `StarLSM`), leaf engines/shims (`ExtentKeyValStore`, `SingleFileLSM`, `MmapSingleKV`, `JsonKV`, `BoltDbShim`, `SQLiteKV`, `nuDbShim`, `PudgeShim`, `MegaPool`, `S3Shim`), crash-recovery invariants, and measured Apple Silicon benchmark figures from `BenchmarkStoresSmall`.
+2. `website/install.sh`:
+   - Verifies SHA-256 checksums before extraction.
+   - Installs prebuilt `ensemblekv-tool` on macOS 12+ (`arm64` & `x86_64`, verifying `codesign --verify --strict`), Linux `x86_64`, and Linux `arm64`, or builds from the SHA-256-verified source archive with `CGO_ENABLED=0 go build` when `ENSEMBLEKV_FROM_SOURCE=1` or on other POSIX hosts.
+   - Symlinks `ensemblekv-tool` into `~/.local/bin`, backs up any distinct pre-existing target, adds `~/.local/bin` to shell profile `PATH` if needed, and runs a write/read self-check against an `extent` store.
